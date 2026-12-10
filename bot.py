@@ -3,6 +3,7 @@ import json
 import time
 import asyncio
 import datetime
+from collections import deque
 from threading import Thread
 
 import discord
@@ -10,6 +11,7 @@ from discord.ext import commands, tasks
 from dotenv import load_dotenv
 from flask import Flask
 from groq import Groq
+import yt_dlp
 
 # =====================================================================
 # 1. CONFIGURATION & INITIALIZATION
@@ -23,25 +25,43 @@ PREFIX = "!"
 FAQ_FILE = "faqs.json"
 START_TIME = time.time()
 
-# Initialize Free Groq AI Client (optional - bot works without it too)
 ai_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-# Store short conversation history per channel
 channel_memory: dict[int, list[dict[str, str]]] = {}
 MAX_MEMORY_TURNS = 6
 
-# Track users currently using Copy Mode: {channel_id: set_of_user_ids}
 copy_sessions: dict[int, set[int]] = {}
+
+# Per-server music queues: {guild_id: deque([track_dict, ...])}
+music_queues: dict[int, deque[dict]] = {}
+now_playing: dict[int, dict] = {}
+
+YTDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "default_search": "ytsearch1",
+    "source_address": "0.0.0.0",
+}
+
+FFMPEG_OPTIONS = {
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+ytdl = yt_dlp.YoutubeDL(YTDL_OPTIONS)
 
 intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.presences = True
+intents.voice_states = True
 
 bot = commands.Bot(
     command_prefix=PREFIX,
     intents=intents,
-    help_command=None,  # Custom rich embed !help command
+    help_command=None,
     case_insensitive=True,
 )
 
@@ -74,7 +94,7 @@ DEFAULT_FAQS = {
     "website": "Visit our official website at https://example.com",
     "rules": "Please read <#rules> and treat everyone with respect!",
     "support": "Need help? Use `!ask <your question>` or open a ticket in <#support>.",
-    "hello": "Hey there! 👋 Ask me anything using `!ask <question>` or type `!help` to see all commands."
+    "hello": "Hey there! 👋 Ask me anything using `!ask <question>` or type `!help` to see all commands.",
 }
 
 
@@ -97,7 +117,7 @@ def save_faqs(data: dict[str, str]) -> None:
 faqs = load_faqs()
 
 # =====================================================================
-# 4. HELPER FUNCTIONS (EMBEDS & FREE AI ENGINE)
+# 4. HELPER FUNCTIONS (EMBEDS, AI & MUSIC ENGINE)
 # =====================================================================
 def create_embed(
     title: str,
@@ -115,8 +135,65 @@ def create_embed(
     return embed
 
 
+def format_duration(seconds: int | float | None) -> str:
+    if not seconds:
+        return "Live / Unknown"
+    seconds = int(seconds)
+    mins, secs = divmod(seconds, 60)
+    hours, mins = divmod(mins, 60)
+    return f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins}:{secs:02d}"
+
+
+async def extract_track(query: str, requester: str) -> dict:
+    """Fetches stream URL and metadata without blocking Discord's event loop."""
+    loop = asyncio.get_running_loop()
+    data = await loop.run_in_executor(None, lambda: ytdl.extract_info(query, download=False))
+    if "entries" in data:
+        if not data["entries"]:
+            raise ValueError("No matching audio found.")
+        data = data["entries"][0]
+    return {
+        "title": data.get("title", "Unknown Track"),
+        "stream_url": data["url"],
+        "webpage_url": data.get("webpage_url", query),
+        "duration": format_duration(data.get("duration")),
+        "requester": requester,
+    }
+
+
+def play_next_in_queue(guild: discord.Guild, text_channel: discord.abc.Messageable):
+    """Callback triggered when a track finishes playing."""
+    queue = music_queues.get(guild.id)
+    vc = guild.voice_client
+    if not vc or not vc.is_connected():
+        now_playing.pop(guild.id, None)
+        return
+
+    if not queue:
+        now_playing.pop(guild.id, None)
+        return
+
+    next_track = queue.popleft()
+    now_playing[guild.id] = next_track
+
+    source = discord.FFmpegPCMAudio(next_track["stream_url"], **FFMPEG_OPTIONS)
+    audio = discord.PCMVolumeTransformer(source, volume=0.6)
+
+    def after_playing(err):
+        if err:
+            print(f"Player error in {guild.name}: {err}")
+        play_next_in_queue(guild, text_channel)
+
+    vc.play(audio, after=after_playing)
+    embed = create_embed(
+        title="🎶 Now Playing",
+        description=f"**[{next_track['title']}]({next_track['webpage_url']})**\nDuration: `{next_track['duration']}` • Requested by: **{next_track['requester']}**",
+        color=discord.Color.purple(),
+    )
+    asyncio.run_coroutine_threadsafe(text_channel.send(embed=embed), bot.loop)
+
+
 async def generate_ai_answer(channel_id: int, user_name: str, question: str) -> str:
-    """Queries Groq's free-tier Llama model with short per-channel context."""
     if not ai_client:
         return (
             "ℹ️ **AI answers are currently turned off.**\n"
@@ -183,11 +260,11 @@ def split_message(text: str, limit: int = 1950) -> list[str]:
 # =====================================================================
 @bot.event
 async def on_ready():
-    print("==========================================")
-    print(f"✅ Logged in as: {bot.user} (ID: {bot.user.id})")
-    print(f"✅ Command Prefix: {PREFIX}")
-    print(f"✅ Connected to {len(bot.guilds)} server(s)")
-    print("==========================================")
+    print("==========================================", flush=True)
+    print(f"✅ Logged in as: {bot.user} (ID: {bot.user.id})", flush=True)
+    print(f"✅ Command Prefix: {PREFIX}", flush=True)
+    print(f"✅ Connected to {len(bot.guilds)} server(s)", flush=True)
+    print("==========================================", flush=True)
     if not rotate_status.is_running():
         rotate_status.start()
 
@@ -195,9 +272,9 @@ async def on_ready():
 @tasks.loop(minutes=5)
 async def rotate_status():
     statuses = [
-        discord.Activity(type=discord.ActivityType.listening, name=f"{PREFIX}help | {PREFIX}ask"),
+        discord.Activity(type=discord.ActivityType.listening, name=f"{PREFIX}help | {PREFIX}play"),
         discord.Activity(type=discord.ActivityType.watching, name=f"{len(bot.guilds)} servers"),
-        discord.Game(name=f"{PREFIX}startcopy | {PREFIX}faqs"),
+        discord.Game(name=f"{PREFIX}ask | {PREFIX}startcopy"),
     ]
     current = statuses[int(time.time() // 300) % len(statuses)]
     await bot.change_presence(status=discord.Status.online, activity=current)
@@ -205,14 +282,12 @@ async def rotate_status():
 
 @bot.event
 async def on_message(message: discord.Message):
-    # Ignore messages from bots
     if message.author.bot:
         return
 
     content_clean = message.content.strip()
     content_lower = content_clean.lower()
 
-    # Support "!stop copy" and "!start copy" with a space as well
     if content_lower == f"{PREFIX}stop copy":
         copy_sessions.get(message.channel.id, set()).discard(message.author.id)
         await message.reply("🛑 Stopped copying your messages!")
@@ -223,16 +298,13 @@ async def on_message(message: discord.Message):
         await message.reply("🦜 **Copy Mode ON!** I will now repeat everything you type here. Type `!stopcopy` to stop.")
         return
 
-    # 1. Process standard '!' commands first
     if message.content.startswith(PREFIX):
         await bot.process_commands(message)
         return
 
-    # 2. Copy Mode: Repeat whatever the user sends if active in this channel
     active_copiers = copy_sessions.get(message.channel.id, set())
     if message.author.id in active_copiers:
         if message.content:
-            # Prevent @everyone / @here abuse while copying
             safe_mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
             await message.channel.send(message.content, allowed_mentions=safe_mentions)
         elif message.attachments:
@@ -240,7 +312,6 @@ async def on_message(message: discord.Message):
                 await message.channel.send(attachment.url)
         return
 
-    # 3. Respond if someone mentions (@Bot) directly with a question
     if bot.user and bot.user in message.mentions:
         cleaned_question = (
             message.content.replace(f"<@{bot.user.id}>", "")
@@ -257,7 +328,6 @@ async def on_message(message: discord.Message):
                 await message.reply(chunk, mention_author=False)
         return
 
-    # 4. Smart Auto-Reply Scanner (checks saved FAQ triggers)
     words = set(content_lower.replace("?", "").replace("!", "").replace(".", "").split())
     for trigger, reply_text in faqs.items():
         trigger_lower = trigger.lower()
@@ -281,10 +351,7 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
                 for chunk in split_message(answer):
                     await ctx.reply(chunk, mention_author=False)
             return
-        await ctx.reply(
-            f"❓ Unknown command. Type `{PREFIX}help` to see all commands.",
-            delete_after=10,
-        )
+        await ctx.reply(f"❓ Unknown command. Type `{PREFIX}help` to see all commands.", delete_after=10)
     elif isinstance(error, commands.MissingRequiredArgument):
         await ctx.reply(f"⚠️ Missing argument! Check `{PREFIX}help` for proper usage.")
     elif isinstance(error, commands.MissingPermissions):
@@ -294,25 +361,169 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 
 
 # =====================================================================
-# 6. BOT COMMANDS
+# 6. MUSIC COMMANDS
+# =====================================================================
+@bot.command(name="join", aliases=["connect"])
+async def join_command(ctx: commands.Context):
+    """Joins the voice channel you are currently in."""
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.reply("⚠️ Join a voice channel first so I know where to connect!")
+        return
+
+    channel = ctx.author.voice.channel
+    if ctx.voice_client:
+        await ctx.voice_client.move_to(channel)
+    else:
+        await channel.connect()
+    await ctx.reply(f"🔊 Joined **{channel.name}**!")
+
+
+@bot.command(name="play", aliases=["p"])
+async def play_command(ctx: commands.Context, *, query: str):
+    """Plays an audio stream or search query in your voice channel."""
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.reply("⚠️ Join a voice channel first before using `!play`!")
+        return
+
+    if not ctx.voice_client:
+        await ctx.author.voice.channel.connect()
+    elif ctx.voice_client.channel != ctx.author.voice.channel:
+        await ctx.voice_client.move_to(ctx.author.voice.channel)
+
+    async with ctx.typing():
+        try:
+            track = await extract_track(query, ctx.author.display_name)
+        except Exception as e:
+            await ctx.reply(f"❌ Could not load audio: `{e}`")
+            return
+
+    queue = music_queues.setdefault(ctx.guild.id, deque())
+    queue.append(track)
+
+    if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
+        play_next_in_queue(ctx.guild, ctx.channel)
+    else:
+        embed = create_embed(
+            title="➕ Added to Queue",
+            description=f"**[{track['title']}]({track['webpage_url']})**\nDuration: `{track['duration']}` • Position: `#{len(queue)}`",
+            color=discord.Color.blue(),
+        )
+        await ctx.reply(embed=embed)
+
+
+@bot.command(name="pause")
+async def pause_command(ctx: commands.Context):
+    """Pauses the currently playing audio."""
+    vc = ctx.voice_client
+    if vc and vc.is_playing():
+        vc.pause()
+        await ctx.reply("⏸️ Paused playback. Type `!resume` to continue.")
+    else:
+        await ctx.reply("ℹ️ Nothing is currently playing.")
+
+
+@bot.command(name="resume")
+async def resume_command(ctx: commands.Context):
+    """Resumes paused audio."""
+    vc = ctx.voice_client
+    if vc and vc.is_paused():
+        vc.resume()
+        await ctx.reply("▶️ Resumed playback!")
+    else:
+        await ctx.reply("ℹ️ Playback isn't paused right now.")
+
+
+@bot.command(name="skip", aliases=["next", "s"])
+async def skip_command(ctx: commands.Context):
+    """Skips to the next track in the queue."""
+    vc = ctx.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()  # Triggers after_playing -> play_next_in_queue
+        await ctx.reply("⏭️ Skipped!")
+    else:
+        await ctx.reply("ℹ️ Nothing is playing to skip.")
+
+
+@bot.command(name="queue", aliases=["qlist"])
+async def queue_command(ctx: commands.Context):
+    """Shows the currently playing track and upcoming queue."""
+    current = now_playing.get(ctx.guild.id)
+    queue = music_queues.get(ctx.guild.id, deque())
+
+    if not current and not queue:
+        await ctx.reply("📭 The music queue is empty. Use `!play <song name or URL>` to start!")
+        return
+
+    lines = []
+    if current:
+        lines.append(f"**Now Playing:** [{current['title']}]({current['webpage_url']}) (`{current['duration']}`)\n")
+
+    if queue:
+        lines.append("**Up Next:**")
+        for idx, item in enumerate(list(queue)[:10], start=1):
+            lines.append(f"`{idx}.` [{item['title']}]({item['webpage_url']}) (`{item['duration']}`)")
+        if len(queue) > 10:
+            lines.append(f"*...and {len(queue) - 10} more track(s)*")
+
+    embed = create_embed(
+        title="🎵 Music Queue",
+        description="\n".join(lines),
+        color=discord.Color.purple(),
+    )
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="stop")
+async def stop_command(ctx: commands.Context):
+    """Stops playback and clears the queue without leaving the voice channel."""
+    music_queues.pop(ctx.guild.id, None)
+    now_playing.pop(ctx.guild.id, None)
+    vc = ctx.voice_client
+    if vc and (vc.is_playing() or vc.is_paused()):
+        vc.stop()
+    await ctx.reply("⏹️ Stopped music and cleared the queue.")
+
+
+@bot.command(name="leave", aliases=["disconnect", "dc"])
+async def leave_command(ctx: commands.Context):
+    """Disconnects the bot from the voice channel."""
+    music_queues.pop(ctx.guild.id, None)
+    now_playing.pop(ctx.guild.id, None)
+    vc = ctx.voice_client
+    if vc and vc.is_connected():
+        await vc.disconnect()
+        await ctx.reply("👋 Disconnected from voice channel.")
+    else:
+        await ctx.reply("ℹ️ I'm not in a voice channel right now.")
+
+
+# =====================================================================
+# 7. GENERAL, AI, COPY & UTILITY COMMANDS
 # =====================================================================
 @bot.command(name="help", aliases=["commands", "h"])
 async def help_command(ctx: commands.Context):
-    """Shows all available commands in an organized menu."""
     embed = create_embed(
         title="🤖 All Bot Commands",
-        description=(
-            f"**Prefix:** `{PREFIX}`\n"
-            f"Ask questions anytime with `{PREFIX}ask`, mention me (`@{bot.user.name}`), "
-            f"or turn on Copy Mode so I repeat your messages!"
-        ),
+        description=f"**Prefix:** `{PREFIX}` • Music, AI Q&A, Copy Mode & Auto-Replies",
         color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="🎵 Music Commands",
+        value=(
+            f"`{PREFIX}join` — Join your current voice channel\n"
+            f"`{PREFIX}play <song or URL>` — Play or queue a track\n"
+            f"`{PREFIX}pause` / `{PREFIX}resume` — Pause or resume audio\n"
+            f"`{PREFIX}skip` — Skip to the next song\n"
+            f"`{PREFIX}queue` — View the current playlist\n"
+            f"`{PREFIX}stop` / `{PREFIX}leave` — Stop music or leave voice channel"
+        ),
+        inline=False,
     )
     embed.add_field(
         name="🦜 Copy / Mimic Commands",
         value=(
-            f"`{PREFIX}startcopy` — Make the bot repeat everything you chat in this channel\n"
-            f"`{PREFIX}stopcopy` (or `{PREFIX}stop copy`) — Stop repeating your messages"
+            f"`{PREFIX}startcopy` — Repeat everything you chat in this channel\n"
+            f"`{PREFIX}stopcopy` (or `{PREFIX}stop copy`) — Stop copying you"
         ),
         inline=False,
     )
@@ -320,28 +531,16 @@ async def help_command(ctx: commands.Context):
         name="🧠 Q&A & AI Commands",
         value=(
             f"`{PREFIX}ask <question>` — Ask any question and get a smart answer\n"
-            f"`{PREFIX}resetai` — Clear the bot's conversation memory in this channel\n"
+            f"`{PREFIX}resetai` — Clear conversation memory in this channel\n"
             f"`@Mention <question>` — Mention the bot directly to chat"
         ),
         inline=False,
     )
     embed.add_field(
-        name="⚡ Auto-Reply & FAQ Commands",
+        name="⚡ Auto-Reply & Utility",
         value=(
-            f"`{PREFIX}faqs` — List all automatic keyword triggers\n"
-            f"`{PREFIX}addfaq <keyword> | <reply>` — Add a new auto-reply *(Admin)*\n"
-            f"`{PREFIX}removefaq <keyword>` — Delete an auto-reply *(Admin)*"
-        ),
-        inline=False,
-    )
-    embed.add_field(
-        name="🛠️ Utility & Moderation",
-        value=(
-            f"`{PREFIX}help` — Show this command list\n"
-            f"`{PREFIX}ping` — Check bot latency, uptime & AI status\n"
-            f"`{PREFIX}serverinfo` — View details about this Discord server\n"
-            f"`{PREFIX}userinfo [@user]` — View profile details of a member\n"
-            f"`{PREFIX}clear <amount>` — Bulk delete messages *(Manage Messages)*"
+            f"`{PREFIX}faqs` / `{PREFIX}addfaq` / `{PREFIX}removefaq` — Manage auto-replies\n"
+            f"`{PREFIX}ping` / `{PREFIX}serverinfo` / `{PREFIX}userinfo` / `{PREFIX}clear`"
         ),
         inline=False,
     )
@@ -350,14 +549,12 @@ async def help_command(ctx: commands.Context):
 
 @bot.command(name="startcopy", aliases=["copy", "mimic"])
 async def start_copy_command(ctx: commands.Context):
-    """Starts repeating every message sent by the user in this channel."""
     copy_sessions.setdefault(ctx.channel.id, set()).add(ctx.author.id)
     await ctx.reply("🦜 **Copy Mode ON!** I will now repeat everything you type here. Type `!stopcopy` to stop.")
 
 
 @bot.command(name="stopcopy", aliases=["uncopy", "stopmimic"])
 async def stop_copy_command(ctx: commands.Context):
-    """Stops repeating messages for the user in this channel."""
     active_copiers = copy_sessions.get(ctx.channel.id, set())
     if ctx.author.id in active_copiers:
         active_copiers.discard(ctx.author.id)
@@ -369,7 +566,6 @@ async def stop_copy_command(ctx: commands.Context):
 @bot.command(name="ask", aliases=["q", "question", "ai"])
 @commands.cooldown(1, 3, commands.BucketType.user)
 async def ask_command(ctx: commands.Context, *, question: str):
-    """Answers any question asked by a user."""
     async with ctx.typing():
         answer = await generate_ai_answer(ctx.channel.id, ctx.author.display_name, question)
         chunks = split_message(answer)
@@ -382,18 +578,15 @@ async def ask_command(ctx: commands.Context, *, question: str):
 
 @bot.command(name="resetai", aliases=["clearmemory"])
 async def reset_ai_command(ctx: commands.Context):
-    """Clears the AI conversation memory for the current channel."""
     channel_memory.pop(ctx.channel.id, None)
     await ctx.reply("🧹 Conversation memory for this channel has been cleared!")
 
 
 @bot.command(name="faqs", aliases=["triggers", "autoreplies"])
 async def list_faqs_command(ctx: commands.Context):
-    """Lists all configured auto-reply triggers."""
     if not faqs:
         await ctx.reply(f"No auto-replies set yet. Admins can add one with `{PREFIX}addfaq keyword | reply`.")
         return
-
     lines = [f"• **`{k}`** → {v[:80]}{'...' if len(v) > 80 else ''}" for k, v in faqs.items()]
     embed = create_embed(
         title="⚡ Active Auto-Reply Triggers",
@@ -406,80 +599,57 @@ async def list_faqs_command(ctx: commands.Context):
 @bot.command(name="addfaq")
 @commands.has_permissions(manage_guild=True)
 async def add_faq_command(ctx: commands.Context, *, entry: str):
-    """Adds a new auto-reply. Usage: !addfaq keyword | Your reply message here"""
     if "|" not in entry:
-        await ctx.reply(f"⚠️ Format error! Separate the trigger and reply with `|`:\nExample: `{PREFIX}addfaq discord | Invite your friends with discord.gg/example`")
+        await ctx.reply(f"⚠️ Separate trigger and reply with `|`:\nExample: `{PREFIX}addfaq discord | Invite friends with discord.gg/example`")
         return
-
     trigger, reply_text = [part.strip() for part in entry.split("|", 1)]
     if not trigger or not reply_text:
-        await ctx.reply("⚠️ Both the trigger keyword and reply text must be non-empty.")
+        await ctx.reply("⚠️ Both trigger and reply must be non-empty.")
         return
-
     faqs[trigger.lower()] = reply_text
     save_faqs(faqs)
-
-    embed = create_embed(
-        title="✅ Auto-Reply Added",
-        description=f"**Trigger:** `{trigger.lower()}`\n**Reply:** {reply_text}",
-        color=discord.Color.green(),
-    )
-    await ctx.reply(embed=embed)
+    await ctx.reply(embed=create_embed("✅ Auto-Reply Added", f"**Trigger:** `{trigger.lower()}`\n**Reply:** {reply_text}", discord.Color.green()))
 
 
 @bot.command(name="removefaq", aliases=["delfaq"])
 @commands.has_permissions(manage_guild=True)
 async def remove_faq_command(ctx: commands.Context, *, trigger: str):
-    """Removes an existing auto-reply trigger."""
     key = trigger.lower().strip()
     if key in faqs:
         del faqs[key]
         save_faqs(faqs)
         await ctx.reply(f"🗑️ Removed auto-reply trigger **`{key}`**.")
     else:
-        await ctx.reply(f"❌ Trigger **`{key}`** was not found. Use `{PREFIX}faqs` to see all triggers.")
+        await ctx.reply(f"❌ Trigger **`{key}`** was not found.")
 
 
 @bot.command(name="ping", aliases=["status", "uptime"])
 async def ping_command(ctx: commands.Context):
-    """Shows bot latency, uptime, and AI status."""
-    uptime_seconds = int(time.time() - START_TIME)
-    uptime_str = str(datetime.timedelta(seconds=uptime_seconds))
+    uptime_str = str(datetime.timedelta(seconds=int(time.time() - START_TIME)))
     latency_ms = round(bot.latency * 1000)
-
-    embed = create_embed(
-        title="🏓 Pong! Bot Status",
-        color=discord.Color.green(),
-    )
+    embed = create_embed(title="🏓 Pong! Bot Status", color=discord.Color.green())
     embed.add_field(name="API Latency", value=f"`{latency_ms} ms`", inline=True)
     embed.add_field(name="Uptime", value=f"`{uptime_str}`", inline=True)
-    embed.add_field(name="AI Engine", value="✅ Enabled" if ai_client else "ℹ️ Off (FAQ Mode)", inline=True)
+    embed.add_field(name="AI Engine", value="✅ Enabled" if ai_client else "ℹ️ Off", inline=True)
     await ctx.send(embed=embed)
 
 
 @bot.command(name="serverinfo")
 async def server_info_command(ctx: commands.Context):
-    """Displays information about the current server."""
     guild = ctx.guild
     if not guild:
         return
-    embed = create_embed(
-        title=f"📊 Server Info: {guild.name}",
-        color=discord.Color.gold(),
-    )
+    embed = create_embed(title=f"📊 Server Info: {guild.name}", color=discord.Color.gold())
     if guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
     embed.add_field(name="Owner", value=str(guild.owner), inline=True)
     embed.add_field(name="Members", value=str(guild.member_count), inline=True)
     embed.add_field(name="Channels", value=str(len(guild.channels)), inline=True)
-    embed.add_field(name="Roles", value=str(len(guild.roles)), inline=True)
-    embed.add_field(name="Created On", value=guild.created_at.strftime("%Y-%m-%d"), inline=True)
     await ctx.send(embed=embed)
 
 
 @bot.command(name="userinfo", aliases=["whois"])
 async def user_info_command(ctx: commands.Context, member: discord.Member = None):
-    """Displays information about a user."""
     member = member or ctx.author
     roles = [role.mention for role in member.roles if role.name != "@everyone"]
     embed = create_embed(
@@ -489,8 +659,6 @@ async def user_info_command(ctx: commands.Context, member: discord.Member = None
     embed.set_thumbnail(url=member.display_avatar.url)
     embed.add_field(name="Username", value=str(member), inline=True)
     embed.add_field(name="User ID", value=str(member.id), inline=True)
-    embed.add_field(name="Joined Server", value=member.joined_at.strftime("%Y-%m-%d") if member.joined_at else "Unknown", inline=True)
-    embed.add_field(name="Account Created", value=member.created_at.strftime("%Y-%m-%d"), inline=True)
     embed.add_field(name=f"Roles ({len(roles)})", value=" ".join(roles) if roles else "None", inline=False)
     await ctx.send(embed=embed)
 
@@ -498,7 +666,6 @@ async def user_info_command(ctx: commands.Context, member: discord.Member = None
 @bot.command(name="clear", aliases=["purge"])
 @commands.has_permissions(manage_messages=True)
 async def clear_command(ctx: commands.Context, amount: int = 5):
-    """Deletes a specified number of messages."""
     if amount < 1 or amount > 100:
         await ctx.reply("⚠️ Please specify a number between `1` and `100`.")
         return
@@ -509,7 +676,7 @@ async def clear_command(ctx: commands.Context, amount: int = 5):
 
 
 # =====================================================================
-# 7. ENTRY POINT
+# 8. ENTRY POINT
 # =====================================================================
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
