@@ -23,7 +23,11 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 PREFIX = "!"
 FAQ_FILE = "faqs.json"
+SUDO_FILE = "sudo_users.json"
 START_TIME = time.time()
+
+# Optional: Add your Discord User ID inside this set as a backup (e.g., {123456789012345678})
+OWNER_IDS: set[int] = set()
 
 ai_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
@@ -69,7 +73,47 @@ bot = commands.Bot(
 )
 
 # =====================================================================
-# 2. KEEP-ALIVE WEB SERVER (FOR 24/7 CLOUD HOSTING)
+# 2. SUDO ACCESS CONTROL ENGINE
+# =====================================================================
+def load_sudo_users() -> set[int]:
+    if not os.path.exists(SUDO_FILE):
+        save_sudo_users(set())
+        return set()
+    try:
+        with open(SUDO_FILE, "r", encoding="utf-8") as f:
+            return set(int(uid) for uid in json.load(f))
+    except (json.JSONDecodeError, IOError, ValueError):
+        return set()
+
+
+def save_sudo_users(users: set[int]) -> None:
+    with open(SUDO_FILE, "w", encoding="utf-8") as f:
+        json.dump(list(users), f, indent=4)
+
+
+sudo_users = load_sudo_users()
+
+
+def is_sudo_user(user_id: int) -> bool:
+    if user_id in OWNER_IDS or user_id in sudo_users:
+        return True
+    if bot.owner_id and user_id == bot.owner_id:
+        return True
+    if bot.owner_ids and user_id in bot.owner_ids:
+        return True
+    return False
+
+
+def sudo_only():
+    async def predicate(ctx: commands.Context) -> bool:
+        if is_sudo_user(ctx.author.id):
+            return True
+        raise commands.CheckFailure("🚫 **Sudo Only:** Only authorized sudo users can use music and copy commands.")
+    return commands.check(predicate)
+
+
+# =====================================================================
+# 3. KEEP-ALIVE WEB SERVER
 # =====================================================================
 app = Flask(__name__)
 
@@ -90,14 +134,13 @@ def start_keep_alive():
 
 
 # =====================================================================
-# 3. FAQ & AUTO-REPLY STORAGE ENGINE
+# 4. FAQ & AUTO-REPLY STORAGE ENGINE
 # =====================================================================
 DEFAULT_FAQS = {
     "ip": "Our server IP is `play.example.com` (Version 1.21+).",
     "website": "Visit our official website at https://example.com",
     "rules": "Please read <#rules> and treat everyone with respect!",
     "support": "Need help? Use `!ask <your question>` or open a ticket in <#support>.",
-    "hello": "Hey there! 👋 Ask me anything using `!ask <question>` or type `!help` to see all commands.",
 }
 
 
@@ -120,7 +163,7 @@ def save_faqs(data: dict[str, str]) -> None:
 faqs = load_faqs()
 
 # =====================================================================
-# 4. HELPER FUNCTIONS (EMBEDS, AI & MUSIC ENGINE)
+# 5. HELPER FUNCTIONS (EMBEDS, AI & MUSIC ENGINE)
 # =====================================================================
 def create_embed(
     title: str,
@@ -148,7 +191,6 @@ def format_duration(seconds: int | float | None) -> str:
 
 
 def _sync_extract(query: str) -> dict:
-    """Tries YouTube mobile client first, then falls back to SoundCloud if blocked."""
     is_url = query.startswith(("http://", "https://"))
     try:
         data = ytdl.extract_info(query, download=False)
@@ -168,7 +210,6 @@ def _sync_extract(query: str) -> dict:
 
 
 async def extract_track(query: str, requester: str) -> dict:
-    """Fetches stream URL and metadata without blocking Discord's event loop."""
     loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(None, lambda: _sync_extract(query))
     return {
@@ -181,7 +222,6 @@ async def extract_track(query: str, requester: str) -> dict:
 
 
 def play_next_in_queue(guild: discord.Guild, text_channel: discord.abc.Messageable):
-    """Callback triggered when a track finishes playing."""
     queue = music_queues.get(guild.id)
     vc = guild.voice_client
     if not vc or not vc.is_connected():
@@ -214,10 +254,7 @@ def play_next_in_queue(guild: discord.Guild, text_channel: discord.abc.Messageab
 
 async def generate_ai_answer(channel_id: int, user_name: str, question: str) -> str:
     if not ai_client:
-        return (
-            "ℹ️ **AI answers are currently turned off.**\n"
-            "Type `!faqs` to see all automatic keyword replies, or an admin can add new ones with `!addfaq keyword | reply`."
-        )
+        return "ℹ️ **AI answers are currently turned off.** Check your `GROQ_API_KEY`."
 
     history = channel_memory.setdefault(channel_id, [])
     messages = [
@@ -225,8 +262,7 @@ async def generate_ai_answer(channel_id: int, user_name: str, question: str) -> 
             "role": "system",
             "content": (
                 "You are a helpful, friendly Discord server assistant. "
-                "Keep answers clear, accurate, and formatted cleanly using Discord Markdown. "
-                "Stay under 1800 characters so your response fits in one Discord message."
+                "Keep answers clear, accurate, and under 1800 characters."
             ),
         }
     ]
@@ -236,24 +272,31 @@ async def generate_ai_answer(channel_id: int, user_name: str, question: str) -> 
 
     messages.append({"role": "user", "content": f"{user_name}: {question}"})
 
-    try:
-        completion = await asyncio.to_thread(
-            ai_client.chat.completions.create,
-            model="llama-3.1-8b-instant",
-            messages=messages,
-            temperature=0.7,
-            max_tokens=700,
-        )
-        answer = completion.choices[0].message.content.strip()
+    models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "gemma2-9b-it"]
+    last_error = None
 
-        history.append({"role": "user", "content": f"{user_name}: {question}"})
-        history.append({"role": "assistant", "content": answer})
-        if len(history) > MAX_MEMORY_TURNS * 2:
-            channel_memory[channel_id] = history[-(MAX_MEMORY_TURNS * 2):]
+    for model_name in models_to_try:
+        try:
+            completion = await asyncio.to_thread(
+                ai_client.chat.completions.create,
+                model=model_name,
+                messages=messages,
+                temperature=0.7,
+                max_tokens=700,
+            )
+            answer = completion.choices[0].message.content.strip()
 
-        return answer
-    except Exception as e:
-        return f"❌ **AI Error:** Could not fetch a response right now (`{e}`)."
+            history.append({"role": "user", "content": f"{user_name}: {question}"})
+            history.append({"role": "assistant", "content": answer})
+            if len(history) > MAX_MEMORY_TURNS * 2:
+                channel_memory[channel_id] = history[-(MAX_MEMORY_TURNS * 2):]
+
+            return answer
+        except Exception as e:
+            last_error = e
+            continue
+
+    return f"❌ **AI Error:** Could not reach Groq (`{last_error}`). Check that your `GROQ_API_KEY` is valid."
 
 
 def split_message(text: str, limit: int = 1950) -> list[str]:
@@ -275,13 +318,17 @@ def split_message(text: str, limit: int = 1950) -> list[str]:
 
 
 # =====================================================================
-# 5. BOT EVENTS, COPY MODE & AUTO-REPLY LISTENER
+# 6. BOT EVENTS, COPY MODE & AUTO-REPLY LISTENER
 # =====================================================================
 @bot.event
 async def on_ready():
+    app_info = await bot.application_info()
+    if app_info.owner:
+        OWNER_IDS.add(app_info.owner.id)
     print("==========================================", flush=True)
     print(f"✅ Logged in as: {bot.user} (ID: {bot.user.id})", flush=True)
-    print(f"✅ Command Prefix: {PREFIX}", flush=True)
+    print(f"✅ Bot Owner ID(s): {OWNER_IDS}", flush=True)
+    print(f"✅ Sudo User ID(s): {sudo_users}", flush=True)
     print(f"✅ Connected to {len(bot.guilds)} server(s)", flush=True)
     print("==========================================", flush=True)
     if not rotate_status.is_running():
@@ -293,7 +340,7 @@ async def rotate_status():
     statuses = [
         discord.Activity(type=discord.ActivityType.listening, name=f"{PREFIX}help | {PREFIX}play"),
         discord.Activity(type=discord.ActivityType.watching, name=f"{len(bot.guilds)} servers"),
-        discord.Game(name=f"{PREFIX}ask | {PREFIX}startcopy"),
+        discord.Game(name=f"{PREFIX}ask | {PREFIX}help"),
     ]
     current = statuses[int(time.time() // 300) % len(statuses)]
     await bot.change_presence(status=discord.Status.online, activity=current)
@@ -308,11 +355,17 @@ async def on_message(message: discord.Message):
     content_lower = content_clean.lower()
 
     if content_lower == f"{PREFIX}stop copy":
+        if not is_sudo_user(message.author.id):
+            await message.reply("🚫 **Sudo Only:** Only authorized sudo users can use Copy Mode.")
+            return
         copy_sessions.get(message.channel.id, set()).discard(message.author.id)
         await message.reply("🛑 Stopped copying your messages!")
         return
 
     if content_lower == f"{PREFIX}start copy":
+        if not is_sudo_user(message.author.id):
+            await message.reply("🚫 **Sudo Only:** Only authorized sudo users can use Copy Mode.")
+            return
         copy_sessions.setdefault(message.channel.id, set()).add(message.author.id)
         await message.reply("🦜 **Copy Mode ON!** I will now repeat everything you type here. Type `!stopcopy` to stop.")
         return
@@ -322,7 +375,7 @@ async def on_message(message: discord.Message):
         return
 
     active_copiers = copy_sessions.get(message.channel.id, set())
-    if message.author.id in active_copiers:
+    if message.author.id in active_copiers and is_sudo_user(message.author.id):
         if message.content:
             safe_mentions = discord.AllowedMentions(everyone=False, roles=False, users=True)
             await message.channel.send(message.content, allowed_mentions=safe_mentions)
@@ -331,7 +384,10 @@ async def on_message(message: discord.Message):
                 await message.channel.send(attachment.url)
         return
 
-    if bot.user and bot.user in message.mentions:
+    explicit_mention = bot.user and (
+        f"<@{bot.user.id}>" in message.content or f"<@!{bot.user.id}>" in message.content
+    )
+    if explicit_mention:
         cleaned_question = (
             message.content.replace(f"<@{bot.user.id}>", "")
             .replace(f"<@!{bot.user.id}>", "")
@@ -362,7 +418,9 @@ async def on_message(message: discord.Message):
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
-    if isinstance(error, commands.CommandNotFound):
+    if isinstance(error, commands.CheckFailure):
+        await ctx.reply(str(error), delete_after=10)
+    elif isinstance(error, commands.CommandNotFound):
         raw_text = ctx.message.content[len(PREFIX):].strip()
         if raw_text.endswith("?") and len(raw_text) > 3:
             async with ctx.typing():
@@ -380,7 +438,48 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 
 
 # =====================================================================
-# 6. MUSIC COMMANDS
+# 7. SUDO MANAGEMENT COMMANDS
+# =====================================================================
+@bot.command(name="addsudo", aliases=["sudo"])
+@sudo_only()
+async def add_sudo_command(ctx: commands.Context, member: discord.Member):
+    if member.bot:
+        await ctx.reply("⚠️ You cannot grant sudo to a bot.")
+        return
+    sudo_users.add(member.id)
+    save_sudo_users(sudo_users)
+    await ctx.reply(f"✅ Added **{member.display_name}** (`{member.id}`) to Sudo Users.")
+
+
+@bot.command(name="removesudo", aliases=["delsudo", "unsudo"])
+@sudo_only()
+async def remove_sudo_command(ctx: commands.Context, member: discord.Member):
+    if member.id in OWNER_IDS:
+        await ctx.reply("🚫 You cannot remove the bot owner from sudo.")
+        return
+    if member.id in sudo_users:
+        sudo_users.discard(member.id)
+        save_sudo_users(sudo_users)
+        await ctx.reply(f"🗑️ Removed **{member.display_name}** from Sudo Users.")
+    else:
+        await ctx.reply(f"ℹ️ **{member.display_name}** is not in the Sudo Users list.")
+
+
+@bot.command(name="sudolist", aliases=["sudos"])
+@sudo_only()
+async def sudo_list_command(ctx: commands.Context):
+    all_ids = OWNER_IDS | sudo_users
+    lines = [f"• <@{uid}> (`{uid}`){' — **Owner**' if uid in OWNER_IDS else ''}" for uid in all_ids]
+    embed = create_embed(
+        title="🔐 Authorized Sudo Users",
+        description="\n".join(lines) if lines else "No sudo users configured.",
+        color=discord.Color.gold(),
+    )
+    await ctx.send(embed=embed)
+
+
+# =====================================================================
+# 8. MUSIC COMMANDS (SUDO ONLY)
 # =====================================================================
 async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
     if not ctx.author.voice or not ctx.author.voice.channel:
@@ -392,6 +491,7 @@ async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
     if vc and vc.is_connected():
         if vc.channel != channel:
             await vc.move_to(channel)
+        await ctx.guild.change_voice_state(channel=channel, self_mute=False, self_deaf=True)
         return vc
 
     if vc:
@@ -400,16 +500,19 @@ async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
     await asyncio.sleep(1.0)
 
     try:
-        return await channel.connect(timeout=30.0, reconnect=False)
+        vc = await channel.connect(timeout=30.0, reconnect=False, self_mute=False, self_deaf=True)
+        await ctx.guild.change_voice_state(channel=channel, self_mute=False, self_deaf=True)
+        return vc
     except asyncio.TimeoutError:
         if ctx.voice_client and ctx.voice_client.is_connected():
+            await ctx.guild.change_voice_state(channel=channel, self_mute=False, self_deaf=True)
             return ctx.voice_client
         raise
 
 
 @bot.command(name="join", aliases=["connect"])
+@sudo_only()
 async def join_command(ctx: commands.Context):
-    """Joins the voice channel you are currently in."""
     try:
         vc = await ensure_voice(ctx)
         if vc:
@@ -419,12 +522,12 @@ async def join_command(ctx: commands.Context):
 
 
 @bot.command(name="play", aliases=["p"])
+@sudo_only()
 async def play_command(ctx: commands.Context, *, query: str):
-    """Plays an audio stream or search query in your voice channel."""
     try:
         vc = await ensure_voice(ctx)
     except asyncio.TimeoutError:
-        await ctx.reply("⚠️ Voice connection timed out. Make sure I have **Connect** & **Speak** permissions in that voice channel.")
+        await ctx.reply("⚠️ Voice connection timed out. Make sure I have **Connect** & **Speak** permissions.")
         return
 
     if not vc:
@@ -452,6 +555,7 @@ async def play_command(ctx: commands.Context, *, query: str):
 
 
 @bot.command(name="pause")
+@sudo_only()
 async def pause_command(ctx: commands.Context):
     vc = ctx.voice_client
     if vc and vc.is_playing():
@@ -462,6 +566,7 @@ async def pause_command(ctx: commands.Context):
 
 
 @bot.command(name="resume")
+@sudo_only()
 async def resume_command(ctx: commands.Context):
     vc = ctx.voice_client
     if vc and vc.is_paused():
@@ -472,6 +577,7 @@ async def resume_command(ctx: commands.Context):
 
 
 @bot.command(name="skip", aliases=["next", "s"])
+@sudo_only()
 async def skip_command(ctx: commands.Context):
     vc = ctx.voice_client
     if vc and (vc.is_playing() or vc.is_paused()):
@@ -510,6 +616,7 @@ async def queue_command(ctx: commands.Context):
 
 
 @bot.command(name="stop")
+@sudo_only()
 async def stop_command(ctx: commands.Context):
     music_queues.pop(ctx.guild.id, None)
     now_playing.pop(ctx.guild.id, None)
@@ -520,6 +627,7 @@ async def stop_command(ctx: commands.Context):
 
 
 @bot.command(name="leave", aliases=["disconnect", "dc"])
+@sudo_only()
 async def leave_command(ctx: commands.Context):
     music_queues.pop(ctx.guild.id, None)
     now_playing.pop(ctx.guild.id, None)
@@ -532,7 +640,7 @@ async def leave_command(ctx: commands.Context):
 
 
 # =====================================================================
-# 7. GENERAL, AI, COPY & UTILITY COMMANDS
+# 9. COPY, AI & UTILITY COMMANDS
 # =====================================================================
 @bot.command(name="help", aliases=["commands", "h"])
 async def help_command(ctx: commands.Context):
@@ -542,7 +650,7 @@ async def help_command(ctx: commands.Context):
         color=discord.Color.blurple(),
     )
     embed.add_field(
-        name="🎵 Music Commands",
+        name="🎵 Music Commands (Sudo Only)",
         value=(
             f"`{PREFIX}join` — Join your current voice channel\n"
             f"`{PREFIX}play <song or URL>` — Play or queue a track\n"
@@ -554,7 +662,7 @@ async def help_command(ctx: commands.Context):
         inline=False,
     )
     embed.add_field(
-        name="🦜 Copy / Mimic Commands",
+        name="🦜 Copy / Mimic Commands (Sudo Only)",
         value=(
             f"`{PREFIX}startcopy` — Repeat everything you chat in this channel\n"
             f"`{PREFIX}stopcopy` (or `{PREFIX}stop copy`) — Stop copying you"
@@ -562,19 +670,19 @@ async def help_command(ctx: commands.Context):
         inline=False,
     )
     embed.add_field(
-        name="🧠 Q&A & AI Commands",
+        name="🔐 Sudo Management (Sudo Only)",
         value=(
-            f"`{PREFIX}ask <question>` — Ask any question and get a smart answer\n"
-            f"`{PREFIX}resetai` — Clear conversation memory in this channel\n"
-            f"`@Mention <question>` — Mention the bot directly to chat"
+            f"`{PREFIX}addsudo @user` — Allow a user to use music & copy\n"
+            f"`{PREFIX}removesudo @user` — Remove sudo access\n"
+            f"`{PREFIX}sudolist` — View authorized sudo users"
         ),
         inline=False,
     )
     embed.add_field(
-        name="⚡ Auto-Reply & Utility",
+        name="🧠 Q&A & Utility",
         value=(
-            f"`{PREFIX}faqs` / `{PREFIX}addfaq` / `{PREFIX}removefaq` — Manage auto-replies\n"
-            f"`{PREFIX}ping` / `{PREFIX}serverinfo` / `{PREFIX}userinfo` / `{PREFIX}clear`"
+            f"`{PREFIX}ask <question>` / `@Mention <question>` — Ask AI\n"
+            f"`{PREFIX}resetai` / `{PREFIX}faqs` / `{PREFIX}ping` / `{PREFIX}serverinfo` / `{PREFIX}userinfo`"
         ),
         inline=False,
     )
@@ -582,12 +690,14 @@ async def help_command(ctx: commands.Context):
 
 
 @bot.command(name="startcopy", aliases=["copy", "mimic"])
+@sudo_only()
 async def start_copy_command(ctx: commands.Context):
     copy_sessions.setdefault(ctx.channel.id, set()).add(ctx.author.id)
     await ctx.reply("🦜 **Copy Mode ON!** I will now repeat everything you type here. Type `!stopcopy` to stop.")
 
 
 @bot.command(name="stopcopy", aliases=["uncopy", "stopmimic"])
+@sudo_only()
 async def stop_copy_command(ctx: commands.Context):
     active_copiers = copy_sessions.get(ctx.channel.id, set())
     if ctx.author.id in active_copiers:
@@ -619,7 +729,7 @@ async def reset_ai_command(ctx: commands.Context):
 @bot.command(name="faqs", aliases=["triggers", "autoreplies"])
 async def list_faqs_command(ctx: commands.Context):
     if not faqs:
-        await ctx.reply(f"No auto-replies set yet. Admins can add one with `{PREFIX}addfaq keyword | reply`.")
+        await ctx.reply(f"No auto-replies set yet. Sudo users can add one with `{PREFIX}addfaq keyword | reply`.")
         return
     lines = [f"• **`{k}`** → {v[:80]}{'...' if len(v) > 80 else ''}" for k, v in faqs.items()]
     embed = create_embed(
@@ -631,7 +741,7 @@ async def list_faqs_command(ctx: commands.Context):
 
 
 @bot.command(name="addfaq")
-@commands.has_permissions(manage_guild=True)
+@sudo_only()
 async def add_faq_command(ctx: commands.Context, *, entry: str):
     if "|" not in entry:
         await ctx.reply(f"⚠️ Separate trigger and reply with `|`:\nExample: `{PREFIX}addfaq discord | Invite friends with discord.gg/example`")
@@ -646,7 +756,7 @@ async def add_faq_command(ctx: commands.Context, *, entry: str):
 
 
 @bot.command(name="removefaq", aliases=["delfaq"])
-@commands.has_permissions(manage_guild=True)
+@sudo_only()
 async def remove_faq_command(ctx: commands.Context, *, trigger: str):
     key = trigger.lower().strip()
     if key in faqs:
@@ -698,7 +808,7 @@ async def user_info_command(ctx: commands.Context, member: discord.Member = None
 
 
 @bot.command(name="clear", aliases=["purge"])
-@commands.has_permissions(manage_messages=True)
+@sudo_only()
 async def clear_command(ctx: commands.Context, amount: int = 5):
     if amount < 1 or amount > 100:
         await ctx.reply("⚠️ Please specify a number between `1` and `100`.")
@@ -710,7 +820,7 @@ async def clear_command(ctx: commands.Context, amount: int = 5):
 
 
 # =====================================================================
-# 8. ENTRY POINT
+# 10. ENTRY POINT
 # =====================================================================
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
