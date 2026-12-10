@@ -155,7 +155,6 @@ def _sync_extract(query: str) -> dict:
     except Exception:
         if is_url:
             raise
-        # Automatic SoundCloud fallback when cloud server IP is rate-limited by YouTube
         data = ytdl.extract_info(f"scsearch1:{query}", download=False)
 
     if "entries" in data:
@@ -397,8 +396,15 @@ async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
 
     if vc:
         await vc.disconnect(force=True)
+    await ctx.guild.change_voice_state(channel=None)
+    await asyncio.sleep(1.0)
 
-    return await channel.connect(timeout=20.0, reconnect=True)
+    try:
+        return await channel.connect(timeout=30.0, reconnect=False)
+    except asyncio.TimeoutError:
+        if ctx.voice_client and ctx.voice_client.is_connected():
+            return ctx.voice_client
+        raise
 
 
 @bot.command(name="join", aliases=["connect"])
