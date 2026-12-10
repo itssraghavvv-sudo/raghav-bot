@@ -31,8 +31,6 @@ channel_memory: dict[int, list[dict[str, str]]] = {}
 MAX_MEMORY_TURNS = 6
 
 copy_sessions: dict[int, set[int]] = {}
-
-# Per-server music queues: {guild_id: deque([track_dict, ...])}
 music_queues: dict[int, deque[dict]] = {}
 now_playing: dict[int, dict] = {}
 
@@ -43,6 +41,11 @@ YTDL_OPTIONS = {
     "no_warnings": True,
     "default_search": "ytsearch1",
     "source_address": "0.0.0.0",
+    "extractor_args": {
+        "youtube": {
+            "player_client": ["android", "ios", "web"],
+        }
+    },
 }
 
 FFMPEG_OPTIONS = {
@@ -144,14 +147,31 @@ def format_duration(seconds: int | float | None) -> str:
     return f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins}:{secs:02d}"
 
 
+def _sync_extract(query: str) -> dict:
+    """Tries YouTube mobile client first, then falls back to SoundCloud if blocked."""
+    is_url = query.startswith(("http://", "https://"))
+    try:
+        data = ytdl.extract_info(query, download=False)
+    except Exception:
+        if is_url:
+            raise
+        # Automatic SoundCloud fallback when cloud server IP is rate-limited by YouTube
+        data = ytdl.extract_info(f"scsearch1:{query}", download=False)
+
+    if "entries" in data:
+        if not data["entries"]:
+            if not is_url:
+                data = ytdl.extract_info(f"scsearch1:{query}", download=False)
+            if not data.get("entries"):
+                raise ValueError("No matching audio found.")
+        data = data["entries"][0]
+    return data
+
+
 async def extract_track(query: str, requester: str) -> dict:
     """Fetches stream URL and metadata without blocking Discord's event loop."""
     loop = asyncio.get_running_loop()
-    data = await loop.run_in_executor(None, lambda: ytdl.extract_info(query, download=False))
-    if "entries" in data:
-        if not data["entries"]:
-            raise ValueError("No matching audio found.")
-        data = data["entries"][0]
+    data = await loop.run_in_executor(None, lambda: _sync_extract(query))
     return {
         "title": data.get("title", "Unknown Track"),
         "stream_url": data["url"],
@@ -181,7 +201,7 @@ def play_next_in_queue(guild: discord.Guild, text_channel: discord.abc.Messageab
 
     def after_playing(err):
         if err:
-            print(f"Player error in {guild.name}: {err}")
+            print(f"Player error in {guild.name}: {err}", flush=True)
         play_next_in_queue(guild, text_channel)
 
     vc.play(audio, after=after_playing)
@@ -363,32 +383,46 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 # =====================================================================
 # 6. MUSIC COMMANDS
 # =====================================================================
+async def ensure_voice(ctx: commands.Context) -> discord.VoiceClient | None:
+    if not ctx.author.voice or not ctx.author.voice.channel:
+        await ctx.reply("⚠️ Join a voice channel first!")
+        return None
+
+    channel = ctx.author.voice.channel
+    vc = ctx.voice_client
+    if vc and vc.is_connected():
+        if vc.channel != channel:
+            await vc.move_to(channel)
+        return vc
+
+    if vc:
+        await vc.disconnect(force=True)
+
+    return await channel.connect(timeout=20.0, reconnect=True)
+
+
 @bot.command(name="join", aliases=["connect"])
 async def join_command(ctx: commands.Context):
     """Joins the voice channel you are currently in."""
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.reply("⚠️ Join a voice channel first so I know where to connect!")
-        return
-
-    channel = ctx.author.voice.channel
-    if ctx.voice_client:
-        await ctx.voice_client.move_to(channel)
-    else:
-        await channel.connect()
-    await ctx.reply(f"🔊 Joined **{channel.name}**!")
+    try:
+        vc = await ensure_voice(ctx)
+        if vc:
+            await ctx.reply(f"🔊 Joined **{vc.channel.name}**!")
+    except asyncio.TimeoutError:
+        await ctx.reply("⚠️ Voice connection timed out. Try `!join` again in a few seconds.")
 
 
 @bot.command(name="play", aliases=["p"])
 async def play_command(ctx: commands.Context, *, query: str):
     """Plays an audio stream or search query in your voice channel."""
-    if not ctx.author.voice or not ctx.author.voice.channel:
-        await ctx.reply("⚠️ Join a voice channel first before using `!play`!")
+    try:
+        vc = await ensure_voice(ctx)
+    except asyncio.TimeoutError:
+        await ctx.reply("⚠️ Voice connection timed out. Make sure I have **Connect** & **Speak** permissions in that voice channel.")
         return
 
-    if not ctx.voice_client:
-        await ctx.author.voice.channel.connect()
-    elif ctx.voice_client.channel != ctx.author.voice.channel:
-        await ctx.voice_client.move_to(ctx.author.voice.channel)
+    if not vc:
+        return
 
     async with ctx.typing():
         try:
@@ -400,7 +434,7 @@ async def play_command(ctx: commands.Context, *, query: str):
     queue = music_queues.setdefault(ctx.guild.id, deque())
     queue.append(track)
 
-    if not ctx.voice_client.is_playing() and not ctx.voice_client.is_paused():
+    if not vc.is_playing() and not vc.is_paused():
         play_next_in_queue(ctx.guild, ctx.channel)
     else:
         embed = create_embed(
@@ -413,7 +447,6 @@ async def play_command(ctx: commands.Context, *, query: str):
 
 @bot.command(name="pause")
 async def pause_command(ctx: commands.Context):
-    """Pauses the currently playing audio."""
     vc = ctx.voice_client
     if vc and vc.is_playing():
         vc.pause()
@@ -424,7 +457,6 @@ async def pause_command(ctx: commands.Context):
 
 @bot.command(name="resume")
 async def resume_command(ctx: commands.Context):
-    """Resumes paused audio."""
     vc = ctx.voice_client
     if vc and vc.is_paused():
         vc.resume()
@@ -435,10 +467,9 @@ async def resume_command(ctx: commands.Context):
 
 @bot.command(name="skip", aliases=["next", "s"])
 async def skip_command(ctx: commands.Context):
-    """Skips to the next track in the queue."""
     vc = ctx.voice_client
     if vc and (vc.is_playing() or vc.is_paused()):
-        vc.stop()  # Triggers after_playing -> play_next_in_queue
+        vc.stop()
         await ctx.reply("⏭️ Skipped!")
     else:
         await ctx.reply("ℹ️ Nothing is playing to skip.")
@@ -446,7 +477,6 @@ async def skip_command(ctx: commands.Context):
 
 @bot.command(name="queue", aliases=["qlist"])
 async def queue_command(ctx: commands.Context):
-    """Shows the currently playing track and upcoming queue."""
     current = now_playing.get(ctx.guild.id)
     queue = music_queues.get(ctx.guild.id, deque())
 
@@ -475,7 +505,6 @@ async def queue_command(ctx: commands.Context):
 
 @bot.command(name="stop")
 async def stop_command(ctx: commands.Context):
-    """Stops playback and clears the queue without leaving the voice channel."""
     music_queues.pop(ctx.guild.id, None)
     now_playing.pop(ctx.guild.id, None)
     vc = ctx.voice_client
@@ -486,12 +515,11 @@ async def stop_command(ctx: commands.Context):
 
 @bot.command(name="leave", aliases=["disconnect", "dc"])
 async def leave_command(ctx: commands.Context):
-    """Disconnects the bot from the voice channel."""
     music_queues.pop(ctx.guild.id, None)
     now_playing.pop(ctx.guild.id, None)
     vc = ctx.voice_client
     if vc and vc.is_connected():
-        await vc.disconnect()
+        await vc.disconnect(force=True)
         await ctx.reply("👋 Disconnected from voice channel.")
     else:
         await ctx.reply("ℹ️ I'm not in a voice channel right now.")
